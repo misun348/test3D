@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>HORSE CORE · 3D 말 이동 테스트</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--fg:#3b3b3b;--sub:#8a8a8a;--panel:rgba(255,255,255,.85);--line:rgba(0,0,0,.12);box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--fg:#3b3b3b;--sub:#8a8a8a;--panel:rgba(255,255,255,.88);--line:rgba(0,0,0,.14)}}
+:root[data-theme="dark"]{--fg:#3b3b3b;--sub:#8a8a8a;--panel:rgba(255,255,255,.88);--line:rgba(0,0,0,.14)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+html,body{height:100%;margin:0;background:#fff;overflow:hidden;color:var(--fg);font:13px/1.6 system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:default}
+#hud{position:fixed;left:12px;top:calc(12px + env(safe-area-inset-top,0px));max-width:calc(100vw - 24px);padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:10px;backdrop-filter:blur(6px);pointer-events:none}
+#hud b{letter-spacing:.08em}#hud .k{color:var(--sub);font-size:12px;margin-top:4px}#st{font-variant-numeric:tabular-nums}
+#msg{display:none;position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));padding:10px 14px;background:var(--panel);border:1px solid var(--line);border-radius:10px;color:#b3261e;white-space:pre-wrap;font-size:12px}
+</style></head><body>
+<div id="hud"><b>HORSE CORE</b> · 3D 말 이동 테스트<br><span id="st"></span>
+<div class="k">마우스 이동 = 시점 · W 전진 · Shift 질주 · Space 점프<br>클릭하면 마우스 고정 (Esc 해제) · 휠 줌<br>G 격자 · H 숨기기</div></div>
+<div id="msg"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>window.THREE||document.write('<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"><\/script>')</script>
+<script>
+const say=m=>{const d=document.getElementById('msg');d.style.display='block';d.textContent=m};
+addEventListener('error',e=>say('오류: '+e.message));
+if(!window.THREE)say('3D 라이브러리를 불러오지 못했어요. 새로고침 해보세요.');
+const T=THREE,V3=(x,y,z)=>new T.Vector3(x,y,z),TP=6.2832,DOWN=V3(0,-1,0);
+const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a)),cl=(v,a,b)=>Math.max(a,Math.min(b,v)),ex=(r,dt)=>1-Math.exp(-r*dt),mix=(a,b,t)=>a+(b-a)*t;
+const ss=(a,b,x)=>{x=cl((x-a)/(b-a),0,1);return x*x*(3-2*x)};
+
+// ── 렌더러 / 조명 / 흰 공간
+const R=new T.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));R.setClearColor(0xffffff);
+R.outputEncoding=T.sRGBEncoding;R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;document.body.prepend(R.domElement);
+const scene=new T.Scene();scene.fog=new T.Fog(0xffffff,28,100);
+const cam=new T.PerspectiveCamera(55,1,.1,300);
+function resize(){R.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()}addEventListener('resize',resize);resize();
+scene.add(new T.HemisphereLight(0xffffff,0xd8d8e2,1.0));
+const sun=new T.DirectionalLight(0xffffff,.9);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);
+const sk=sun.shadow.camera;sk.left=sk.bottom=-7;sk.right=sk.top=7;sk.near=1;sk.far=45;sun.shadow.bias=-.0005;scene.add(sun,sun.target);
+const floor=new T.Mesh(new T.PlaneGeometry(300,300),new T.ShadowMaterial({opacity:.2}));floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor);
+const gridMat=new T.ShaderMaterial({transparent:true,depthWrite:false,extensions:{derivatives:true},uniforms:{uC:{value:V3(0,0,0)}},
+vertexShader:'varying vec3 w;void main(){vec4 p=modelMatrix*vec4(position,1.);w=p.xyz;gl_Position=projectionMatrix*viewMatrix*p;}',
+fragmentShader:'varying vec3 w;uniform vec3 uC;float ln(vec2 p,float s){vec2 q=p/s;vec2 g=abs(fract(q-.5)-.5)/fwidth(q);return 1.-min(min(g.x,g.y),1.);}void main(){float f=1.-smoothstep(16.,80.,distance(w.xz,uC.xz));gl_FragColor=vec4(.42,.45,.5,(ln(w.xz,1.)*.08+ln(w.xz,10.)*.14)*f);}'});
+const grid=new T.Mesh(new T.PlaneGeometry(300,300),gridMat);grid.rotation.x=-Math.PI/2;grid.position.y=.003;scene.add(grid);
+
+// ── 먼지
+const NP=200,pp=new Float32Array(NP*3),ps=new Float32Array(NP),pa=new Float32Array(NP),pv=new Float32Array(NP*3),pl=new Float32Array(NP),pg=new Float32Array(NP);let pi=0;
+const pgeo=new T.BufferGeometry();pgeo.setAttribute('position',new T.BufferAttribute(pp,3));pgeo.setAttribute('size',new T.BufferAttribute(ps,1));pgeo.setAttribute('alpha',new T.BufferAttribute(pa,1));
+const pmat=new T.ShaderMaterial({transparent:true,depthWrite:false,uniforms:{uS:{value:600}},
+vertexShader:'attribute float size;attribute float alpha;varying float a;uniform float uS;void main(){a=alpha;vec4 m=modelViewMatrix*vec4(position,1.);gl_PointSize=size*uS/-m.z;gl_Position=projectionMatrix*m;}',
+fragmentShader:'varying float a;void main(){float d=length(gl_PointCoord-.5);gl_FragColor=vec4(.7,.64,.56,smoothstep(.5,.05,d)*a);}'});
+const dust=new T.Points(pgeo,pmat);dust.frustumCulled=false;scene.add(dust);
+function puff(p,vx,vy,vz,s){const i=pi++%NP;pp.set([p.x,p.y+.05,p.z],i*3);pv.set([vx,vy,vz],i*3);pl[i]=1;pg[i]=s}
+
+// ── 말 모델 (사진 기준: 밤색 몸, 검은 다리·갈기·꼬리, 흰 얼굴 줄무늬)
+const M=(c,r=.55)=>new T.MeshStandardMaterial({color:c,roughness:r}),coat=M(0x8a4726,.5),dark=M(0x1d1714,.7),hoofM=M(0x2a2420,.6),white=M(0xf0ebe3),eyeM=new T.MeshBasicMaterial({color:0x080505});
+const SPH=new T.SphereGeometry(1,28,18);
+function E(mat,rx,ry,rz,x,y,z,par){const m=new T.Mesh(SPH,mat);m.scale.set(rx,ry,rz);m.position.set(x,y,z);m.castShadow=true;par.add(m);return m}
+function S(mat,rt,rb,len,par){const g=new T.CylinderGeometry(rt,rb,len,14);g.translate(0,-len/2,0);const m=new T.Mesh(g,mat);m.castShadow=true;m.userData.len=len;par.add(m);return m}
+const root=new T.Group(),body=new T.Group();body.rotation.order='YXZ';root.add(body);scene.add(root);
+const barrel=E(coat,.34,.37,.74,0,0,0,body);
+E(coat,.31,.4,.42,0,.03,.5,body);E(coat,.35,.4,.44,0,.06,-.55,body);
+[1,-1].forEach(s=>{E(coat,.15,.3,.3,s*.27,-.05,.5,body);E(coat,.16,.3,.3,s*.28,-.1,-.55,body)});
+const neck=new T.Group();neck.position.set(0,.28,.8);neck.rotation.order='YXZ';body.add(neck);
+const ng=new T.CylinderGeometry(.115,.215,.95,18);ng.translate(0,.475,0);const nm=new T.Mesh(ng,coat);nm.castShadow=true;neck.add(nm);
+const head=new T.Group();head.position.y=.95;neck.add(head);
+E(coat,.115,.2,.125,0,-.12,0,head);E(coat,.1,.15,.09,0,-.2,-.06,head);
+const mz=S(coat,.078,.06,.36,head);mz.position.set(0,-.2,.045);mz.rotation.x=-.1;
+E(white,.026,.22,.02,0,-.2,.112,head);E(dark,.052,.04,.05,0,-.56,.015,head);
+const ears=[1,-1].map(s=>{const g=new T.ConeGeometry(.045,.19,10);g.translate(0,.095,0);const m=new T.Mesh(g,coat);m.castShadow=true;m.position.set(s*.085,.02,-.06);m.rotation.x=.4;m.userData.s=s;head.add(m);return m});
+[1,-1].forEach(s=>E(eyeM,.022,.03,.03,s*.108,-.1,.04,head));
+// 다리 (2본 IK)
+const L1=.78,L2=.42,L3=.22,legs=[];
+[[1,1],[1,-1],[0,1],[0,-1]].forEach(([front,sx])=>{
+  const l={front,sx,hip:V3(sx*(front?.2:.23),front?-.2:-.12,front?.5:-.62),zc:front?.55:-.55,x:sx*(front?.17:.2),pu:0,pole:V3(0,0,front?1:-1)};
+  l.up=S(coat,front?.1:.135,.06,L1,body);l.lo=S(dark,.05,.04,L2,body);l.pa=S(dark,.04,.045,L3,body);l.ho=S(hoofM,.06,.075,.12,body);
+  l.kn=E(dark,.058,.058,.058,0,0,0,body);l.fl=E(dark,.052,.052,.052,0,0,0,body);legs.push(l)});
+const OW=[.25,.75,0,.5],OT=[0,.5,.5,0],OG=[.5,.62,.12,0]; // LF RF LH RH (걷기/속보/질주)
+// 꼬리 / 갈기 : 지연(스프링) 체인
+function chain(par,n,len,r0,r1){const gs=[];let p=par;for(let i=0;i<n;i++){const g=new T.Group();if(i)g.position.y=-len;S(dark,mix(r0,r1,i/n),mix(r0,r1,(i+1)/n),len,g);p.add(g);gs.push(g);p=g}return{gs,a:new Array(n).fill(0),z:new Array(n).fill(0)}}
+const tails=[0,1,2].map(k=>{const r=new T.Group();r.position.set((k-1)*.045,.3-k*.01,-.93);body.add(r);const c=chain(r,7,.24,.05,.02);c.k=k;return c});
+const manes=[];for(let j=0;j<11;j++){const y=.08+j*.083,r=new T.Group();r.position.set(0,y,-mix(.2,.11,y/.95));neck.add(r);const c=chain(r,2,.19,.032,.012);c.j=j;manes.push(c)}
+
+// ── 상태 / 입력
+let hx=0,hz=0,hy=0,vx=0,vz=0,vy=0,hd=0,lean=0,phase=0,tm=0,sq=0,airT=0,yawN=0,chase=true,jumpQ=false,last=performance.now(),hudT=0;
+let cy=Math.PI,cp=.22,cd=9,cds=9,lastLook=-9,pitchS=0;const tgt=V3(0,1.4,0),K={};
+addEventListener('keydown',e=>{if(e.repeat)return;K[e.code]=1;if(e.code==='Space'){jumpQ=true;e.preventDefault()}
+  if(e.code==='KeyG')grid.visible=!grid.visible;
+  if(e.code==='KeyH'){const h=document.getElementById('hud');h.style.display=h.style.display?'':'none'}if(e.code.startsWith('Arrow'))e.preventDefault()});
+addEventListener('keyup',e=>K[e.code]=0);addEventListener('blur',()=>{for(const k in K)K[k]=0});
+const cv=R.domElement;
+// 마우스 시점: 움직인 방향 그대로 시점이 돌아감 (클릭하면 마우스 고정 → 끝없이 회전)
+function look(dx,dy){cy-=cl(dx,-150,150)*.0028;cp+=cl(dy,-150,150)*.0028}
+cv.addEventListener('click',()=>{if(document.pointerLockElement!==cv&&cv.requestPointerLock){try{const p=cv.requestPointerLock();if(p&&p.catch)p.catch(()=>{})}catch(e){}}});
+addEventListener('mousemove',e=>look(e.movementX||0,e.movementY||0));
+let tp=null;cv.addEventListener('touchstart',e=>{tp=[e.touches[0].clientX,e.touches[0].clientY]},{passive:true});
+cv.addEventListener('touchmove',e=>{if(!tp)return;const t=e.touches[0];look(t.clientX-tp[0],t.clientY-tp[1]);tp=[t.clientX,t.clientY]},{passive:true});
+
+
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('wheel',e=>{cd=cl(cd*(1+Math.sign(e.deltaY)*.1),3.5,24);e.preventDefault()},{passive:false});
+
+const _d=V3(0,0,0);
+function aim(m,a,b){m.position.copy(a);_d.subVectors(b,a);const n=_d.length()||1;m.quaternion.setFromUnitVectors(DOWN,_d.divideScalar(n));m.scale.y=n/m.userData.len}
+function animChain(c,abs,zs,rate,base){let pa=0,pz=0;c.gs.forEach((g,i)=>{const r=ex(rate/(1+.6*i),base.dt);c.a[i]+=(abs(i)-c.a[i])*r;c.z[i]+=(zs(i)-c.z[i])*r;g.rotation.set(c.a[i]-pa,0,c.z[i]-pz);pa=c.a[i];pz=c.z[i]})}
+
+function frame(now){requestAnimationFrame(frame);try{step(now)}catch(e){if(!frame.e){frame.e=1;say('오류: '+e.message+'\n'+String(e.stack||'').split('\n').slice(0,3).join('\n'))}}}
+function step(now){
+  const dt=Math.max(0,Math.min(.05,(now-last)/1000));last=now;tm+=dt;
+  // 이동 (카메라 기준 WASD)
+  const il=K.KeyW?1:0; // 이동은 W만
+  const fx=-Math.sin(cy),fz=-Math.cos(cy),camH=Math.atan2(fx,fz),face=cl(Math.cos(Math.abs(wrap(camH-hd)))*.5+.6,.2,1); // 시선 방향 / 말이 시선을 향한 정도
+  const run=K.ShiftLeft||K.ShiftRight,vmax=(run?12:5.5)*face,air=hy>.03,wx=Math.sin(hd)*il,wz=Math.cos(hd)*il;
+  let dx=wx*vmax-vx,dz=wz*vmax-vz;const dl=Math.hypot(dx,dz),acc=(il>.01?(run?4.5:6):9)*(air?.4:1)*dt;if(dl>acc){dx*=acc/dl;dz*=acc/dl}vx+=dx;vz+=dz;
+  const v=Math.hypot(vx,vz),sn=cl(v/12,0,1);
+  let th=il>0?camH:null; // W를 누르면 말이 마우스(시선) 방향으로 몸을 돌림
+  let tr=0;if(th!==null){const turn=(4.5-2.6*sn)*(v<.3?1.2:1),st=cl(wrap(th-hd),-turn*dt,turn*dt);hd=wrap(hd+st);tr=st/dt}
+  lean+=(cl(tr*Math.min(v,8)*.02,-.3,.3)-lean)*ex(6,dt);
+  if(jumpQ&&hy<=.001&&v>=0){vy=7;jumpQ=false}jumpQ=false;vy-=19*dt;hy+=vy*dt;
+  if(hy<=0){if(vy<-3.5){sq=Math.min(.16,-vy*.014);for(let i=0;i<10;i++){const a=i/10*TP;puff(V3(hx+Math.cos(a)*.7,0,hz+Math.sin(a)*.7),Math.cos(a)*1.6,.5,Math.sin(a)*1.6,.4)}}hy=0;vy=0}
+  hx+=vx*dt;hz+=vz*dt;airT+=((air?1:0)-airT)*ex(9,dt);sq*=Math.exp(-8*dt);
+
+  // ── 보행 파라미터 (속도에 따라 걷기→속보→질주를 연속 블렌딩)
+  const wG=ss(7.5,10.5,v),wW=1-ss(2.2,3.5,v),wT=Math.max(0,1-wW-wG);
+  const beta=wW*.66+wT*.46+wG*.3,lift=(wW*.1+wT*.17+wG*.21)*ss(0,1,v),maxL=Math.min(1.5,.9+.06*v);
+  const f=Math.max(.65,v*beta/maxL),Ls=v*beta/f;phase=(phase+f*dt)%1;const ph=phase;
+  const offs=legs.map((l,i)=>{let X=0,Y=0;[[wW,OW],[wT,OT],[wG,OG]].forEach(([w,o])=>{X+=w*Math.cos(TP*o[i]);Y+=w*Math.sin(TP*o[i])});return Math.atan2(Y,X)/TP});
+  const g1=ss(0,1,v),bob=(wW*.012*Math.cos(2*TP*(ph-.1))+wT*.05*Math.cos(2*TP*(ph-.97))+wG*.12*Math.cos(TP*(ph-.85)))*g1;
+  const pitch0=(wT*.02*Math.sin(2*TP*ph)+wG*.1*Math.sin(TP*(ph-.3)))*g1-cl(vy*.03,-.25,.2)*airT;pitchS+=(pitch0-pitchS)*ex(20,dt);
+  body.position.y=1.28+bob+hy-sq*.15;body.rotation.set(pitchS,wW*.025*Math.sin(TP*ph)*g1,-lean+wW*.02*Math.cos(TP*ph)*g1);
+  root.position.set(hx,0,hz);root.rotation.y=hd;root.updateMatrixWorld(true);
+
+  // ── 다리 IK
+  legs.forEach((l,i)=>{
+    const u=((ph+offs[i])%1+1)%1;let z,y,sf=0;
+    if(u<beta){z=l.zc+Ls*(.5-u/beta);y=0}else{const s=(u-beta)/(1-beta);sf=Math.sin(Math.PI*Math.pow(s,.85));z=l.zc+Ls*(-.5+ss(0,1,s));y=lift*sf}
+    y+=airT*(hy*.9+(l.front?.5:.3));z+=airT*(l.front?.3:-.2);
+    const fw=root.localToWorld(V3(l.x,y,z));
+    if(u<l.pu&&v>2.5&&!air)puff(fw,-vx*.12+(Math.random()-.5)*.8,.5+Math.random()*.7,-vz*.12+(Math.random()-.5)*.8,(.2+Math.random()*.2)*(.6+sn));
+    l.pu=u;
+    const F=body.worldToLocal(fw.clone()),p=.5-.95*sf*cl(lift/.18,0,1)-pitchS-airT*(l.front?.5:-.2),dirP=V3(0,-Math.cos(p),Math.sin(p));
+    const an=F.clone().addScaledVector(dirP,-L3),d=an.clone().sub(l.hip);let dist=Math.min(d.length(),L1+L2-.002);d.normalize();an.copy(l.hip).addScaledVector(d,dist);
+    const a=(L1*L1-L2*L2+dist*dist)/(2*dist),hh=Math.sqrt(Math.max(0,L1*L1-a*a)),pr=l.pole.clone().addScaledVector(d,-l.pole.dot(d)).normalize();
+    const kn=l.hip.clone().addScaledVector(d,a).addScaledVector(pr,hh);
+    aim(l.up,l.hip,kn);aim(l.lo,kn,an);aim(l.pa,an,an.clone().addScaledVector(dirP,L3));aim(l.ho,an.clone().addScaledVector(dirP,L3-.12),an.clone().addScaledVector(dirP,L3));
+    l.kn.position.copy(kn);l.fl.position.copy(an)});
+
+  // ── 목 / 머리 / 귀 / 호흡
+  const ext=ss(0,1,v/10),idle=1-g1;
+  yawN+=(cl(tr*.1,-.5,.5)+Math.sin(tm*.35)*.22*idle-yawN)*ex(5,dt);
+  neck.rotation.set(mix(.95,1.2,ext)+Math.sin(TP*ph+.5)*.06*wW*g1+Math.sin(TP*(ph-.7))*.1*wG-.12*airT+Math.sin(tm*.6)*.03*idle,yawN,0);
+  head.rotation.x=mix(-.6,-1.0,ext)-neck.rotation.x+Math.sin(tm*.8)*.05*idle;
+  ears.forEach((e,i)=>{e.rotation.z=-e.userData.s*(.2+.15*ext)+Math.sin(tm*(2+i)+i*3)*.06*(.3+idle)-(i?Math.max(0,Math.sin(tm*.7))*.0:0);e.rotation.x=.4-.5*ext});
+  const br=Math.sin(tm*(1.8+sn*4))*(.012+.02*sn);barrel.scale.set(.34*(1+br),.37*(1+br),.74);
+
+  // ── 꼬리 / 갈기 (바람·관성)
+  const stream=ss(.1,.9,sn*1.2),bs={dt};
+  tails.forEach(c=>animChain(c,i=>mix(.4*(1-i/7)+.03,1.2-.02*i,stream)+Math.sin(TP*ph*(1+wG)-i*.55+c.k*1.3)*(.04+.18*sn)*(i/7+.2),
+    i=>(Math.sin(tm*(1.3+3*sn)-i*.5+c.k*2)*(.05+.1*sn)+(c.k-1)*.06*stream-lean*1.6)*(i/7+.15),15,bs));
+  manes.forEach(c=>animChain(c,i=>mix(.55,1.4,stream)-neck.rotation.x+mix(.0,.35,stream)*0+i*.2+Math.sin(tm*(2+6*sn)-c.j*.6-i)*(.08+.16*sn),
+    i=>mix(-.55,-.12,stream)+Math.sin(tm*1.7+c.j)*.08+yawN*.5,18,bs));
+
+  // ── 카메라
+  
+  
+  cp=cl(cp,-.3,1.4);cds+=(cd-cds)*ex(8,dt);tgt.lerp(V3(hx,hy*.7+1.45,hz),ex(9,dt));
+  const fov=55+sn*9;if(Math.abs(cam.fov-fov)>.05){cam.fov+=(fov-cam.fov)*ex(4,dt);cam.updateProjectionMatrix()}
+  cam.position.set(tgt.x+Math.sin(cy)*Math.cos(cp)*cds,Math.max(.25,tgt.y+Math.sin(cp)*cds),tgt.z+Math.cos(cy)*Math.cos(cp)*cds);cam.lookAt(tgt);
+
+  // ── 그림자 / 격자 / 먼지
+  sun.position.set(hx+4,12,hz+6);sun.target.position.set(hx,0,hz);floor.position.set(hx,0,hz);grid.position.x=hx;grid.position.z=hz;gridMat.uniforms.uC.value.set(hx,0,hz);
+  for(let i=0;i<NP;i++){if(pl[i]<=0){pa[i]=0;continue}pl[i]-=dt*1.3;const q=Math.exp(-2*dt);for(let k=0;k<3;k++){pv[i*3+k]*=q;pp[i*3+k]+=pv[i*3+k]*dt}ps[i]=pg[i]*(.4+(1-pl[i])*1.7);pa[i]=Math.max(0,pl[i])*.4}
+  pgeo.attributes.position.needsUpdate=pgeo.attributes.size.needsUpdate=pgeo.attributes.alpha.needsUpdate=true;
+  pmat.uniforms.uS.value=innerHeight/(2*Math.tan(cam.fov*Math.PI/360));
+  R.render(scene,cam);
+  hudT+=dt;if(hudT>.1){hudT=0;document.getElementById('st').textContent=(air?'점프':v<.4?'정지':v<2.4?'걷기':v<7.5?'속보':'질주')+' · '+(v*3.6).toFixed(0)+' km/h · 보폭 '+(f).toFixed(2)+' Hz'}
+}
+requestAnimationFrame(frame);
+</script></body></html>
